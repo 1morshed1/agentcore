@@ -30,8 +30,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .errors import MaxStepsExceeded, ToolExecutionError
-from .llm import LLMClient, LLMResponse, ToolCall
+from .errors import IncompleteResponse, MaxStepsExceeded, ToolExecutionError
+from .llm import INCOMPLETE_STOP_REASONS, LLMClient, LLMResponse, ToolCall, ToolResult
 from .memory import Memory
 from .tools import Tool, validate_arguments
 from .tracing import ExecutionTracer
@@ -159,6 +159,8 @@ class Agent:
         Raises:
             MaxStepsExceeded: if the loop runs ``max_steps`` times without the
                 model producing a final answer.
+            IncompleteResponse: if a response was cut off at the token limit or
+                refused, so it holds no usable answer or tool calls.
         """
         # 1. Set up conversation + observability. Reuse any passed-in memory so a
         #    resumed run continues exactly where it left off.
@@ -179,6 +181,10 @@ class Agent:
             # providers require their assistant message to precede the tool result.
             memory.add(response.raw_message or {"role": "assistant", "content": response.content})
 
+            # A truncated or refused response is not an answer, and a tool call
+            # cut off mid-generation must not run. Stop here.
+            self._raise_if_incomplete(response, tracer)
+
             if not response.tool_calls:
                 # No tools requested => this is the final answer. We're done.
                 tracer.log_agent_end(self.name, response.content)
@@ -190,11 +196,12 @@ class Agent:
                     memory=memory,
                 )
 
-            # 3. The model wants to act: run every requested tool and feed results
-            #    back into the conversation.
-            for call in response.tool_calls:
-                result = self._execute_tool(call, tracer)
-                memory.add(self.llm.format_tool_result_message(call, result))
+            # 3. The model wants to act: run every requested tool and feed the
+            #    results back. The client decides the message shape (one message
+            #    per result for OpenAI, one message for all of them for Anthropic).
+            results = [self._execute_tool(call, tracer) for call in response.tool_calls]
+            for message in self.llm.format_tool_results(results):
+                memory.add(message)
             # loop back around — the model will now reason about the observations
 
         # 4. Ran out of steps without a final answer.
@@ -218,35 +225,57 @@ class Agent:
         )
         return response
 
-    def _execute_tool(self, call: ToolCall, tracer: ExecutionTracer) -> str:
-        """Run one tool the model requested, returning a string observation.
+    def _raise_if_incomplete(self, response: LLMResponse, tracer: ExecutionTracer) -> None:
+        """Raise :class:`IncompleteResponse` if the model was cut off or refused."""
+        if response.stop_reason in INCOMPLETE_STOP_REASONS:
+            tracer.log_error(self.name, f"incomplete response: stop_reason={response.stop_reason}")
+            raise IncompleteResponse(self.name, response.stop_reason, response.content)
 
-        Every failure mode is turned into a *string* fed back to the model rather
-        than an exception that crashes the run — this is what lets an agent
-        recover from its own mistakes (wrong tool name, bad arguments, tool that
-        raised). That resilience is a big part of what makes ReAct robust.
+    def _resolve_tool(self, call: ToolCall) -> Tool | str:
+        """Find the tool for ``call`` and check its arguments.
+
+        Returns the :class:`Tool` to run, or an error message for the model if
+        the call can't be run: unknown tool name, arguments that weren't valid
+        JSON, or missing/unexpected arguments. A clear message lets the model
+        correct itself on the next step.
         """
-        start = time.time()
-
-        # Unknown tool: tell the model, don't crash.
         tool = self.tools.get(call.name)
         if tool is None:
-            message = f"Error: unknown tool {call.name!r}. Available: {list(self.tools)}"
-            tracer.log_tool_call(self.name, call.name, call.arguments, message, time.time() - start)
-            return message
-
-        # Validate arguments; a clear message lets the model self-correct.
+            return f"Error: unknown tool {call.name!r}. Available: {list(self.tools)}"
+        if call.parse_error:
+            return f"Tool error: {call.parse_error}"
         try:
             validate_arguments({**tool.parameters, "name": tool.name}, call.arguments)
-            result = tool.execute(**call.arguments)
-            result_str = str(result)
         except ToolExecutionError as exc:
-            result_str = f"Tool error: {exc.original}"
-        except Exception as exc:  # noqa: BLE001 - last-resort guard
-            result_str = f"Tool error: {exc}"
+            return f"Tool error: {exc.original}"
+        return tool
 
-        tracer.log_tool_call(self.name, call.name, call.arguments, result_str, time.time() - start)
-        return result_str
+    def _record_tool(
+        self, call: ToolCall, content: str, is_error: bool, start: float, tracer: ExecutionTracer
+    ) -> ToolResult:
+        tracer.log_tool_call(self.name, call.name, call.arguments, content, time.time() - start)
+        return ToolResult(call=call, content=content, is_error=is_error)
+
+    def _execute_tool(self, call: ToolCall, tracer: ExecutionTracer) -> ToolResult:
+        """Run one tool the model requested, returning its observation.
+
+        Every failure mode is turned into an observation fed back to the model
+        rather than an exception that crashes the run — this is what lets an
+        agent recover from its own mistakes (wrong tool name, malformed or
+        missing arguments, a tool that raised). That resilience is a big part of
+        what makes ReAct robust.
+        """
+        start = time.time()
+        resolved = self._resolve_tool(call)
+        if isinstance(resolved, str):
+            return self._record_tool(call, resolved, True, start, tracer)
+        try:
+            content, is_error = str(resolved.execute(**call.arguments)), False
+        except ToolExecutionError as exc:
+            content, is_error = f"Tool error: {exc.original}", True
+        except Exception as exc:  # noqa: BLE001 - last-resort guard
+            content, is_error = f"Tool error: {exc}", True
+        return self._record_tool(call, content, is_error, start, tracer)
 
     # -- the asynchronous ReAct loop ----------------------------------------
     async def arun(
@@ -284,34 +313,31 @@ class Agent:
             )
 
             memory.add(response.raw_message or {"role": "assistant", "content": response.content})
+            self._raise_if_incomplete(response, tracer)
 
             if not response.tool_calls:
                 tracer.log_agent_end(self.name, response.content)
                 return AgentResult(response.content, self.name, step + 1, tracer, memory)
 
-            for call in response.tool_calls:
-                result = await self._aexecute_tool(call, tracer)
-                memory.add(self.llm.format_tool_result_message(call, result))
+            results = [await self._aexecute_tool(call, tracer) for call in response.tool_calls]
+            for message in self.llm.format_tool_results(results):
+                memory.add(message)
 
         tracer.log_error(self.name, f"hit max_steps={self.max_steps}")
         raise MaxStepsExceeded(
             f"Agent {self.name!r} exceeded max_steps={self.max_steps} without a final answer."
         )
 
-    async def _aexecute_tool(self, call: ToolCall, tracer: ExecutionTracer) -> str:
+    async def _aexecute_tool(self, call: ToolCall, tracer: ExecutionTracer) -> ToolResult:
+        """Async twin of :meth:`_execute_tool`."""
         start = time.time()
-        tool = self.tools.get(call.name)
-        if tool is None:
-            message = f"Error: unknown tool {call.name!r}. Available: {list(self.tools)}"
-            tracer.log_tool_call(self.name, call.name, call.arguments, message, time.time() - start)
-            return message
+        resolved = self._resolve_tool(call)
+        if isinstance(resolved, str):
+            return self._record_tool(call, resolved, True, start, tracer)
         try:
-            validate_arguments({**tool.parameters, "name": tool.name}, call.arguments)
-            result = await tool.aexecute(**call.arguments)
-            result_str = str(result)
+            content, is_error = str(await resolved.aexecute(**call.arguments)), False
         except ToolExecutionError as exc:
-            result_str = f"Tool error: {exc.original}"
+            content, is_error = f"Tool error: {exc.original}", True
         except Exception as exc:  # noqa: BLE001
-            result_str = f"Tool error: {exc}"
-        tracer.log_tool_call(self.name, call.name, call.arguments, result_str, time.time() - start)
-        return result_str
+            content, is_error = f"Tool error: {exc}", True
+        return self._record_tool(call, content, is_error, start, tracer)

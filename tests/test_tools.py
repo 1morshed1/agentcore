@@ -6,6 +6,8 @@ should produce, and how tools behave when called with good and bad arguments.
 
 from __future__ import annotations
 
+from typing import Optional
+
 import pytest
 
 from agentcore import Tool, tool
@@ -47,6 +49,27 @@ def test_optional_type_is_unwrapped():
     # Optional[str] should become a plain string type, optionality via `required`.
     assert maybe.parameters["properties"]["x"] == {"type": "string"}
     assert maybe.parameters["required"] == []
+
+
+def test_optional_non_string_types_keep_their_type():
+    # Regression: `X | None` is a types.UnionType, not a typing.Union, and used
+    # to fall through to the "string" fallback. (str | None hid the bug, since
+    # "string" is also the fallback.)
+    @tool(description="Maybe")
+    def maybe(
+        n: int | None = None,
+        flag: bool | None = None,
+        xs: list[int] | None = None,
+        legacy: Optional[float] = None,  # noqa: UP045 - the typing.Union spelling on purpose
+    ) -> str:
+        return ""
+
+    assert maybe.parameters["properties"] == {
+        "n": {"type": "integer"},
+        "flag": {"type": "boolean"},
+        "xs": {"type": "array", "items": {"type": "integer"}},
+        "legacy": {"type": "number"},
+    }
 
 
 def test_list_type_becomes_array_with_items():
@@ -155,3 +178,9 @@ def test_parse_tool_arguments_handles_string_and_dict():
     assert parse_tool_arguments('{"a": 1}') == {"a": 1}
     assert parse_tool_arguments({"a": 1}) == {"a": 1}
     assert parse_tool_arguments("") == {}
+
+
+@pytest.mark.parametrize("raw", ['{"a": 1, "b": ', "[1, 2]", '"just a string"'])
+def test_parse_tool_arguments_rejects_invalid_or_non_object_json(raw):
+    with pytest.raises(ToolExecutionError):
+        parse_tool_arguments(raw)

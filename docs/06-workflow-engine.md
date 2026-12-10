@@ -79,6 +79,11 @@ so threads give real, wall-clock speedups for I/O-bound work like API calls. (A
 single-node level skips the pool entirely — no thread overhead when there's
 nothing to parallelise.)
 
+If one node in a level fails, the others are still allowed to finish, and each
+one that succeeds is recorded (and checkpointed) before the first error is
+re-raised. Their work is already paid for; throwing it away would mean paying
+for it again on the resumed run.
+
 ### A concurrency subtlety: one tracer per node
 
 Parallel threads must not scribble on the same tracer's event list at once. So

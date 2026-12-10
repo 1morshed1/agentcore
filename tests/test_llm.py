@@ -19,6 +19,7 @@ from agentcore import (
     MockLLM,
     OpenAIClient,
     ToolCall,
+    ToolResult,
     Usage,
     estimate_cost,
 )
@@ -217,3 +218,104 @@ def test_current_claude_pricing():
     assert estimate_cost("claude-haiku-5-5", usage) == pytest.approx(0.60)
     assert estimate_cost("claude-sonnet-5-5", usage) == pytest.approx(12.00)
     assert estimate_cost("claude-opus-5-5", usage) == pytest.approx(24.00)
+
+
+# ---------------------------------------------------------------------------
+# Malformed tool arguments, stop reasons, tool-result batching, timeouts
+# ---------------------------------------------------------------------------
+def _openai_tool_call_response(arguments: str) -> dict:
+    return {
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "add", "arguments": arguments},
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("arguments", ['{"a": 2, "b": ', "[2, 3]"])
+def test_openai_bad_tool_arguments_are_recorded_not_raised(arguments):
+    # Regression: malformed JSON used to raise out of complete() and kill the run.
+    client = OpenAIClient(model="gpt-4o-mini", api_key="k")
+    resp = client._parse_response(_openai_tool_call_response(arguments))
+    call = resp.tool_calls[0]
+    assert call.id == "call_1"
+    assert call.arguments == {}
+    assert call.parse_error  # the agent reports this back to the model
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "expected"),
+    [
+        ("stop", "end"),
+        ("tool_calls", "tool_use"),
+        ("length", "max_tokens"),
+        ("content_filter", "refusal"),
+    ],
+)
+def test_openai_finish_reason_is_normalised(finish_reason, expected):
+    client = OpenAIClient(model="gpt-4o-mini", api_key="k")
+    data = {"choices": [{"finish_reason": finish_reason, "message": {"content": "x"}}]}
+    assert client._parse_response(data).stop_reason == expected
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "expected"),
+    [
+        ("end_turn", "end"),
+        ("stop_sequence", "end"),
+        ("tool_use", "tool_use"),
+        ("max_tokens", "max_tokens"),
+        ("refusal", "refusal"),
+    ],
+)
+def test_anthropic_stop_reason_is_normalised(stop_reason, expected):
+    client = AnthropicClient(api_key="k")
+    data = {"stop_reason": stop_reason, "content": [{"type": "text", "text": "x"}]}
+    assert client._parse_response(data).stop_reason == expected
+
+
+def test_openai_sends_one_tool_message_per_result():
+    # OpenAI requires a separate role="tool" message for every tool call.
+    client = OpenAIClient(model="gpt-4o-mini", api_key="k")
+    messages = client.format_tool_results(
+        [
+            ToolResult(ToolCall("c1", "add", {}), "3"),
+            ToolResult(ToolCall("c2", "add", {}), "boom", is_error=True),
+        ]
+    )
+    assert messages == [
+        {"role": "tool", "tool_call_id": "c1", "content": "3"},
+        {"role": "tool", "tool_call_id": "c2", "content": "boom"},
+    ]
+
+
+@pytest.mark.parametrize("client_cls", [OpenAIClient, AnthropicClient])
+def test_default_timeout_allows_long_generations(client_cls, scripted_http):
+    # Regression: a 60s timeout cut off long non-streaming generations, and
+    # the retry loop then paid for them again. Read timeout now matches the
+    # official SDKs (10 min); connecting still fails fast.
+    sent = scripted_http(
+        [
+            {
+                "choices": [{"finish_reason": "stop", "message": {"content": "hi"}}],
+                "content": [{"type": "text", "text": "hi"}],
+            }
+        ]
+    )
+    client_cls(api_key="k").complete([{"role": "user", "content": "hi"}])
+    timeout = sent.client_kwargs[0]["timeout"]
+    assert timeout.read == 600.0
+    assert timeout.connect == 10.0

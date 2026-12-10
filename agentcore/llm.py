@@ -52,11 +52,32 @@ class ToolCall:
             back, we tag it with this id so the model can pair request↔result.
         name: The name of the tool to run.
         arguments: The arguments, already parsed into a dict.
+        parse_error: Set when the model's arguments could not be parsed (e.g.
+            truncated or malformed JSON). ``arguments`` is then empty, and the
+            agent reports this message back to the model instead of running the
+            tool, so one bad generation can't crash the run.
     """
 
     id: str
     name: str
     arguments: dict[str, Any]
+    parse_error: str | None = None
+
+
+@dataclass
+class ToolResult:
+    """The outcome of running one :class:`ToolCall`, ready to send back.
+
+    Attributes:
+        call: The call this result answers.
+        content: The observation text the model will read.
+        is_error: True if the tool failed (unknown tool, bad arguments, or the
+            tool raised). Providers that support it flag the result as an error.
+    """
+
+    call: ToolCall
+    content: str
+    is_error: bool = False
 
 
 @dataclass
@@ -99,6 +120,10 @@ class LLMResponse:
             the conversation history (providers are picky about getting their own
             message shape back on the next turn).
         model: The model id that produced this response.
+        stop_reason: Why generation stopped, normalised across providers:
+            ``"end"`` (finished normally), ``"tool_use"``, ``"max_tokens"``
+            (output was cut off) or ``"refusal"``. Unrecognised provider values
+            pass through unchanged; ``""`` means unknown (e.g. ``MockLLM``).
     """
 
     content: str
@@ -106,6 +131,28 @@ class LLMResponse:
     usage: Usage = field(default_factory=Usage)
     raw_message: dict[str, Any] = field(default_factory=dict)
     model: str = ""
+    stop_reason: str = ""
+
+
+#: Normalised stop reasons that mean the response is not a usable answer.
+INCOMPLETE_STOP_REASONS = frozenset({"max_tokens", "refusal"})
+
+# Provider stop/finish reasons -> our normalised vocabulary.
+_OPENAI_STOP_REASONS = {
+    "stop": "end",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "length": "max_tokens",
+    "content_filter": "refusal",
+}
+_ANTHROPIC_STOP_REASONS = {
+    "end_turn": "end",
+    "stop_sequence": "end",
+    "tool_use": "tool_use",
+    "max_tokens": "max_tokens",
+    "model_context_window_exceeded": "max_tokens",
+    "refusal": "refusal",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -183,10 +230,19 @@ class LLMClient(ABC):
     #: which Tool.to_*_schema() the agent should call for this provider
     tool_schema_dialect: str = "openai"
 
-    def __init__(self, model: str, *, max_retries: int = 3, timeout: float = 60.0):
+    def __init__(self, model: str, *, max_retries: int = 3, timeout: float = 600.0):
+        # The default read timeout matches the official OpenAI and Anthropic
+        # SDKs (10 minutes). These are non-streaming requests: the server sends
+        # nothing until the whole response is generated, which can take minutes
+        # for long outputs. A short timeout fails those calls, and the retry
+        # loop then pays for the same generation again.
         self.model = model
         self.max_retries = max_retries
         self.timeout = timeout
+
+    def _http_timeout(self) -> httpx.Timeout:
+        """Long read timeout for generation, short connect timeout for dead networks."""
+        return httpx.Timeout(self.timeout, connect=min(self.timeout, 10.0))
 
     @abstractmethod
     def complete(
@@ -206,6 +262,16 @@ class LLMClient(ABC):
         ``{"role": "user", "content": [{"type": "tool_result", ...}]}`` message.
         The agent calls this without needing to know which.
         """
+
+    def format_tool_results(self, results: list[ToolResult]) -> list[dict[str, Any]]:
+        """Build the message(s) that report one turn's tool results to the model.
+
+        The agent calls this once per turn with every result from that turn.
+        The default sends one message per result, which is what OpenAI requires
+        (a ``role: "tool"`` message per call). Providers that want all results
+        in a single message (Anthropic) override this.
+        """
+        return [self.format_tool_result_message(r.call, r.content) for r in results]
 
     # -- shared retry helper -------------------------------------------------
     def _request_with_retries(self, do_request: Callable[[], httpx.Response]) -> httpx.Response:
@@ -282,7 +348,7 @@ class OpenAIClient(LLMClient):
             body["tools"] = tools
 
         def do_request() -> httpx.Response:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=self._http_timeout()) as client:
                 return client.post(
                     self.BASE_URL,
                     headers={
@@ -299,19 +365,32 @@ class OpenAIClient(LLMClient):
         """Translate OpenAI's response JSON into our normalised LLMResponse."""
         # Import here to avoid a circular import (tools imports nothing from us,
         # but keeping this local is tidy and cheap).
+        from .errors import ToolExecutionError
         from .tools import parse_tool_arguments
 
-        message = data["choices"][0]["message"]
+        choice = data["choices"][0]
+        message = choice["message"]
         tool_calls: list[ToolCall] = []
         for call in message.get("tool_calls") or []:
             fn = call["function"]
+            raw_arguments = fn.get("arguments", "{}")
+            # Models sometimes emit malformed or truncated JSON. Don't raise:
+            # record the problem so the agent can report it back to the model.
+            try:
+                arguments, parse_error = parse_tool_arguments(raw_arguments), None
+            except ToolExecutionError as exc:
+                arguments = {}
+                parse_error = f"{exc.original} (raw arguments: {str(raw_arguments)[:200]!r})"
             tool_calls.append(
                 ToolCall(
                     id=call["id"],
                     name=fn["name"],
-                    arguments=parse_tool_arguments(fn.get("arguments", "{}")),
+                    arguments=arguments,
+                    parse_error=parse_error,
                 )
             )
+
+        finish_reason = choice.get("finish_reason") or ""
 
         usage_raw = data.get("usage", {}) or {}
         return LLMResponse(
@@ -323,6 +402,7 @@ class OpenAIClient(LLMClient):
             ),
             raw_message=message,
             model=data.get("model", self.model),
+            stop_reason=_OPENAI_STOP_REASONS.get(finish_reason, finish_reason),
         )
 
     def format_tool_result_message(self, tool_call: ToolCall, result: str) -> dict[str, Any]:
@@ -400,7 +480,7 @@ class AnthropicClient(LLMClient):
             body["tools"] = tools
 
         def do_request() -> httpx.Response:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=self._http_timeout()) as client:
                 return client.post(
                     self.BASE_URL,
                     headers={
@@ -431,6 +511,7 @@ class AnthropicClient(LLMClient):
                 )
 
         usage_raw = data.get("usage", {}) or {}
+        stop_reason = data.get("stop_reason") or ""
         return LLMResponse(
             content="".join(text_parts),
             tool_calls=tool_calls,
@@ -442,20 +523,34 @@ class AnthropicClient(LLMClient):
             # reconstruct the assistant message from them.
             raw_message={"role": "assistant", "content": data.get("content", [])},
             model=data.get("model", self.model),
+            stop_reason=_ANTHROPIC_STOP_REASONS.get(stop_reason, stop_reason),
         )
 
-    def format_tool_result_message(self, tool_call: ToolCall, result: str) -> dict[str, Any]:
-        # Anthropic: a user message carrying a tool_result content block.
-        return {
-            "role": "user",
-            "content": [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": tool_call.id,
-                    "content": result,
-                }
-            ],
+    @staticmethod
+    def _tool_result_block(tool_call: ToolCall, result: str, is_error: bool) -> dict[str, Any]:
+        block: dict[str, Any] = {
+            "type": "tool_result",
+            "tool_use_id": tool_call.id,
+            "content": result,
         }
+        if is_error:
+            block["is_error"] = True
+        return block
+
+    def format_tool_result_message(
+        self, tool_call: ToolCall, result: str, *, is_error: bool = False
+    ) -> dict[str, Any]:
+        # Anthropic: a user message carrying a tool_result content block.
+        return {"role": "user", "content": [self._tool_result_block(tool_call, result, is_error)]}
+
+    def format_tool_results(self, results: list[ToolResult]) -> list[dict[str, Any]]:
+        # Anthropic wants every result from one turn in a SINGLE user message.
+        # Splitting them across messages still works (the API merges consecutive
+        # user turns), but it teaches Claude to stop making parallel tool calls.
+        if not results:
+            return []
+        blocks = [self._tool_result_block(r.call, r.content, r.is_error) for r in results]
+        return [{"role": "user", "content": blocks}]
 
 
 # ---------------------------------------------------------------------------
