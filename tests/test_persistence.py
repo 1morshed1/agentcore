@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
 from agentcore import Agent, Checkpoint, LLMResponse, MockLLM, Workflow
-from agentcore.errors import CheckpointError
+from agentcore.errors import CheckpointError, LLMError
 
 
 def _answering_agent(name: str, answer: str) -> Agent:
@@ -81,3 +82,39 @@ def test_clear_removes_file(tmp_path):
     assert cp.exists()
     cp.clear()
     assert not cp.exists()
+
+
+def test_parallel_failure_still_checkpoints_finished_siblings(tmp_path):
+    """Regression: one failed node used to discard its siblings' finished work.
+
+    `a_fails` fails at once; `b_ok` finishes afterwards. b's output was paid for,
+    so it must reach the checkpoint before the error is re-raised.
+    """
+    cp = Checkpoint(str(tmp_path / "cp.json"))
+
+    def fail(_messages):
+        raise LLMError("boom")
+
+    def slow_ok(_messages):
+        time.sleep(0.2)
+        return LLMResponse(content="sibling output")
+
+    completed: list[str] = []
+    wf = Workflow("parallel")
+    wf.add_agent(Agent("a_fails", "r", MockLLM(responses=fail)), task="t")
+    wf.add_agent(Agent("b_ok", "r", MockLLM(responses=slow_ok)), task="t")
+    with pytest.raises(LLMError, match="boom"):
+        wf.run(checkpoint=cp, on_node_complete=lambda name, _: completed.append(name))
+
+    assert cp.load_outputs() == {"b_ok": "sibling output"}
+    assert completed == ["b_ok"]
+
+    # Resuming re-runs only the failed node. b_ok's MockLLM has no responses,
+    # so the run would fail if b_ok were executed again.
+    resumed = Workflow("parallel")
+    resumed.add_agent(
+        Agent("a_fails", "r", MockLLM(responses=[LLMResponse(content="fixed")])), task="t"
+    )
+    resumed.add_agent(Agent("b_ok", "r", MockLLM(responses=[])), task="t")
+    result = resumed.run(checkpoint=cp)
+    assert result.outputs == {"a_fails": "fixed", "b_ok": "sibling output"}

@@ -64,6 +64,33 @@ class MaxStepsExceeded(AgentCoreError):
     """
 
 
+class IncompleteResponse(AgentCoreError):
+    """Raised when the model stops without producing a usable answer.
+
+    Two cases: the output hit the token limit (``stop_reason == "max_tokens"``),
+    so any text or tool call is cut off; or the model declined the request
+    (``stop_reason == "refusal"``). Either way, returning the text as a final
+    answer would pass a partial or empty result off as a success, and in a
+    workflow it would flow silently into downstream agents. So, like
+    :class:`MaxStepsExceeded`, it is an error.
+
+    Attributes:
+        agent: Name of the agent whose run stopped.
+        stop_reason: The normalised stop reason (``"max_tokens"`` or ``"refusal"``).
+        partial_output: Whatever text the model produced before stopping.
+    """
+
+    def __init__(self, agent: str, stop_reason: str, partial_output: str = ""):
+        self.agent = agent
+        self.stop_reason = stop_reason
+        self.partial_output = partial_output
+        detail = {
+            "max_tokens": "its output was cut off at the token limit",
+            "refusal": "the model declined the request",
+        }.get(stop_reason, f"stop_reason={stop_reason!r}")
+        super().__init__(f"Agent {agent!r} got no usable answer: {detail}.")
+
+
 class LLMError(AgentCoreError):
     """Raised when a raw LLM API call fails in a way we cannot recover from.
 

@@ -35,6 +35,7 @@ from .agent import Agent, AgentResult
 from .errors import (
     AgentCoreError,
     CheckpointError,
+    IncompleteResponse,
     LLMError,
     MaxStepsExceeded,
     ToolError,
@@ -48,6 +49,7 @@ from .llm import (
     MockLLM,
     OpenAIClient,
     ToolCall,
+    ToolResult,
     Usage,
     estimate_cost,
 )
@@ -74,6 +76,7 @@ __all__ = [
     "MockLLM",
     "LLMResponse",
     "ToolCall",
+    "ToolResult",
     "Usage",
     "estimate_cost",
     # memory
@@ -93,6 +96,7 @@ __all__ = [
     "ToolError",
     "ToolExecutionError",
     "MaxStepsExceeded",
+    "IncompleteResponse",
     "LLMError",
     "WorkflowError",
     "CheckpointError",

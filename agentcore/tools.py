@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import types
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Union, get_args, get_origin, get_type_hints
@@ -68,10 +69,11 @@ def _annotation_to_schema(annotation: Any) -> dict[str, Any]:
     Returns a dict like ``{"type": "string"}`` or
     ``{"type": "array", "items": {"type": "integer"}}``.
     """
-    # `Optional[X]` and `X | None` both show up as a typing.Union whose args
-    # include NoneType. Strip the None and recurse on the remaining type.
+    # `Optional[X]` is a typing.Union; the PEP 604 spelling `X | None` is a
+    # types.UnionType (distinct from typing.Union before Python 3.14). Both carry
+    # NoneType in their args: strip it and recurse on the remaining type.
     origin = get_origin(annotation)
-    if origin is Union:
+    if origin is Union or origin is types.UnionType:
         non_none = [a for a in get_args(annotation) if a is not type(None)]
         if len(non_none) == 1:
             return _annotation_to_schema(non_none[0])
@@ -236,13 +238,16 @@ class Tool:
     async def aexecute(self, **kwargs: Any) -> Any:
         """Run the tool from within an existing event loop (async agents).
 
-        Sync tools are executed directly; async tools are awaited. We use the
-        same :class:`ToolExecutionError` wrapping as :meth:`execute`.
+        Async tools are awaited. Sync tools run in a worker thread via
+        ``asyncio.to_thread``: calling them directly would block the event loop,
+        so a slow sync tool (a blocking HTTP call, say) would stall every other
+        agent sharing the loop. We use the same :class:`ToolExecutionError`
+        wrapping as :meth:`execute`.
         """
         try:
             if inspect.iscoroutinefunction(self.func):
                 return await self.func(**kwargs)
-            return self.func(**kwargs)
+            return await asyncio.to_thread(self.func, **kwargs)
         except Exception as exc:  # noqa: BLE001
             raise ToolExecutionError(self.name, exc) from exc
 
@@ -408,12 +413,22 @@ def parse_tool_arguments(raw_arguments: str | dict[str, Any]) -> dict[str, Any]:
     OpenAI returns tool-call arguments as a JSON *string*; Anthropic returns them
     as an already-parsed dict. This helper normalises both so the agent does not
     have to care which provider produced them.
+
+    Raises:
+        ToolExecutionError: if the string is not valid JSON, or is valid JSON
+            but not an object (tool arguments are always keyword arguments).
     """
     if isinstance(raw_arguments, dict):
         return raw_arguments
     if not raw_arguments:
         return {}
     try:
-        return json.loads(raw_arguments)
+        parsed = json.loads(raw_arguments)
     except json.JSONDecodeError as exc:
         raise ToolExecutionError("tool", ValueError(f"Invalid JSON arguments: {exc}")) from exc
+    if not isinstance(parsed, dict):
+        raise ToolExecutionError(
+            "tool",
+            ValueError(f"Tool arguments must be a JSON object, got {type(parsed).__name__}"),
+        )
+    return parsed

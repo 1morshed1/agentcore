@@ -181,6 +181,13 @@ class Workflow:
                 already-completed nodes are skipped on a resumed run.
             on_node_complete: Optional callback fired as each node finishes —
                 useful for progress bars / streaming UIs.
+
+        Raises:
+            Whatever a node raised (the first failure, if several nodes in a
+            level fail). Nodes running in parallel with a failed node are
+            allowed to finish, and their outputs are saved to the checkpoint
+            before the error is re-raised, so a resumed run doesn't pay for
+            them again.
         """
         self._validate()
         levels = self._execution_levels()
@@ -196,6 +203,17 @@ class Workflow:
 
         last_completed = ""
 
+        def record(name: str, result: AgentResult) -> None:
+            """Store one finished node, checkpoint it, and notify the caller."""
+            nonlocal last_completed
+            outputs[name] = result.output
+            results[name] = result
+            last_completed = name
+            if checkpoint is not None:
+                checkpoint.save_outputs(outputs)
+            if on_node_complete:
+                on_node_complete(name, result)
+
         for level in levels:
             # Skip nodes already done in a previous (checkpointed) run.
             pending = [name for name in level if name not in outputs]
@@ -208,30 +226,25 @@ class Workflow:
             if len(pending) == 1:
                 # Single node: run inline (no thread overhead).
                 name = pending[0]
-                result = self._run_node(name, outputs, tracer)
-                outputs[name] = result.output
-                results[name] = result
-                last_completed = name
-                if checkpoint is not None:
-                    checkpoint.save_outputs(outputs)
-                if on_node_complete:
-                    on_node_complete(name, result)
+                record(name, self._run_node(name, outputs, tracer))
             elif pending:
-                # Multiple independent nodes: run them concurrently.
+                # Multiple independent nodes: run them concurrently. If one
+                # fails, keep collecting the others: each finished node is paid
+                # for, so it must reach the checkpoint before we re-raise.
+                first_error: BaseException | None = None
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
                     futures = {
                         pool.submit(self._run_node, name, outputs, tracer): name for name in pending
                     }
                     for future in as_completed(futures):
-                        name = futures[future]
-                        result = future.result()  # re-raises any exception from the node
-                        outputs[name] = result.output
-                        results[name] = result
-                        last_completed = name
-                        if checkpoint is not None:
-                            checkpoint.save_outputs(outputs)
-                        if on_node_complete:
-                            on_node_complete(name, result)
+                        error = future.exception()
+                        if error is not None:
+                            if first_error is None:
+                                first_error = error
+                            continue
+                        record(futures[future], future.result())
+                if first_error is not None:
+                    raise first_error
 
         # For linear pipelines the "final" output is the last topological node.
         # (levels[-1][-1] is deterministic thanks to the sorted() ordering above.)

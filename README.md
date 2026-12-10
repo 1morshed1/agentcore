@@ -263,7 +263,7 @@ agentcore/
 │   └── errors.py         # the exception hierarchy
 ├── docs/                 # design notes — the "why" behind every module
 ├── examples/             # runnable examples (start with 01_offline_demo.py)
-└── tests/                # 63 offline tests
+└── tests/                # 89 offline tests
 ```
 
 ## License

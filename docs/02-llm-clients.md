@@ -29,6 +29,8 @@ class LLMClient(ABC):
 
     def complete(messages, tools) -> LLMResponse: ...
     def format_tool_result_message(tool_call, result) -> dict: ...
+    # optional override: all of one turn's results -> message(s)
+    def format_tool_results(results: list[ToolResult]) -> list[dict]: ...
 ```
 
 Everything else in the library talks only to this interface and only ever
@@ -38,12 +40,20 @@ their quirks upward.
 
 ### The normalised shapes
 
-- `LLMResponse` — `{ content, tool_calls, usage, raw_message, model }`
-- `ToolCall` — `{ id, name, arguments(dict) }`
+- `LLMResponse` — `{ content, tool_calls, usage, raw_message, model, stop_reason }`
+- `ToolCall` — `{ id, name, arguments(dict), parse_error }`
+- `ToolResult` — `{ call, content, is_error }` (what the agent sends back)
 - `Usage` — `{ prompt_tokens, completion_tokens }`
 
 The single most important normalisation is **tool calls**, because that's where
 the two providers diverge the most.
+
+Two smaller ones matter for robustness. If the model emits tool-call arguments
+that aren't valid JSON (it happens, especially when output is cut off), the
+client doesn't raise: it sets `ToolCall.parse_error` and the agent reports that
+back to the model. And `stop_reason` is mapped to one vocabulary (`"end"`,
+`"tool_use"`, `"max_tokens"`, `"refusal"`) so the agent can tell a finished
+answer from a truncated or refused one, whichever provider sent it.
 
 ## OpenAI vs Anthropic: the differences we absorb
 
@@ -53,7 +63,8 @@ the two providers diverge the most.
 | `max_tokens` | optional | **required** |
 | Assistant content | a single string | a **list of typed blocks** (`text`, `tool_use`) |
 | Tool call args | a **JSON string** you must `json.loads` | an **already-parsed dict** |
-| Tool result | `{role: "tool", tool_call_id, content}` | `{role: "user", content: [{type: "tool_result", ...}]}` |
+| Tool result | one `{role: "tool", tool_call_id, content}` per call | **one** `user` message holding every `tool_result` block from the turn |
+| Stop reason | `finish_reason`: `stop`, `tool_calls`, `length`, `content_filter` | `stop_reason`: `end_turn`, `tool_use`, `max_tokens`, `refusal` |
 | Auth header | `Authorization: Bearer <key>` | `x-api-key: <key>` + `anthropic-version` |
 
 `OpenAIClient` and `AnthropicClient` each translate their wire format into the
@@ -79,6 +90,12 @@ every call:
   so we fail fast with a readable message.
 - **Backoff** is exponential: 1s, 2s, 4s. A fixed retry delay would hammer an
   already-struggling server; exponential backoff is the standard, polite pattern.
+
+The default timeout is **10 minutes** to read a response (the same as the
+official OpenAI and Anthropic SDKs) and 10 seconds to connect. These requests
+don't stream, so the server sends nothing until the whole answer is generated,
+which can take minutes. A short read timeout would fail long answers and then
+pay for them again on every retry. Pass `timeout=` to change it.
 
 ## Cost tracking
 
